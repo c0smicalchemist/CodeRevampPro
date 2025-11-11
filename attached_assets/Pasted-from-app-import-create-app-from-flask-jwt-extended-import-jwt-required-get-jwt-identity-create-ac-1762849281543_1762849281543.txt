@@ -1,0 +1,460 @@
+from app import create_app
+from flask_jwt_extended import jwt_required, get_jwt_identity, create_access_token
+from flask import jsonify, request, make_response
+from app.models import db, User, SMSLog, Blacklist
+from app import bcrypt
+import os
+import csv
+from io import StringIO
+from datetime import datetime, timedelta
+import random
+
+app = create_app()
+
+# Status tracking
+system_status = {'api': True, 'smpp': True}
+
+@app.route('/')
+def index():
+    return '''<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SMS Dashboard</title>
+<style>
+body{font-family:Arial,sans-serif;margin:0;padding:20px;background:#f5f5f5;transition:all .3s}
+.dark-mode{background:#1a1a1a!important;color:#fff!important}
+.dark-mode .header,.dark-mode .card,.dark-mode table,.dark-mode .modal-content{background:#2a2a2a!important;color:#fff!important}
+.dark-mode th{background:#3a3a3a!important}
+.dark-mode td,.dark-mode th{border-bottom:1px solid #444!important}
+.dark-mode input,.dark-mode textarea,.dark-mode select{background:#333!important;color:#fff!important;border:1px solid #444!important}
+.dark-mode .inbox-tab{background:#3a3a3a!important;color:#fff!important;border-color:#444!important}
+.container{max-width:1200px;margin:0 auto}
+.header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;background:#fff;padding:20px;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,.1)}
+.btn{padding:8px 16px;margin:5px;background:#4a86e8;color:#fff;border:none;border-radius:4px;cursor:pointer}
+.btn:hover{background:#3d71c9}
+.btn-danger{background:#dc3545}
+.btn-danger:hover{background:#c82333}
+table{width:100%;border-collapse:collapse;background:#fff;margin:10px 0;box-shadow:0 2px 4px rgba(0,0,0,.1);border-radius:8px;overflow:hidden}
+th,td{padding:12px;text-align:left;border-bottom:1px solid #ddd}
+th{background:#f8f9fa;font-weight:600}
+input,textarea,select{width:100%;padding:10px;margin:8px 0;border:1px solid #ddd;border-radius:4px;box-sizing:border-box}
+.card{background:#fff;padding:30px;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,.1);margin-bottom:20px}
+.balance-card{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff}
+.inbox-tabs{display:flex;margin-bottom:20px;border-bottom:1px solid #ddd;flex-wrap:wrap}
+.inbox-tab{padding:10px 20px;cursor:pointer;background:#eee;border:1px solid #ddd;border-bottom:none}
+.inbox-tab.active{background:#4a86e8!important;color:#fff!important;border-color:#4a86e8!important}
+.inbox-content{display:none}
+.inbox-content.active{display:block}
+.modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.5);z-index:1000}
+.modal-content{background:#fff;margin:5% auto;padding:30px;width:90%;max-width:500px;border-radius:8px;max-height:80vh;overflow-y:auto}
+.status-sent,.status-delivered{color:#28a745;font-weight:600}
+.status-failed{color:#dc3545;font-weight:600}
+.status-indicator{width:12px;height:12px;border-radius:50%;display:inline-block;margin-right:8px}
+.status-online{background:#28a745}
+.status-offline{background:#dc3545}
+.upload-area{border:2px dashed #ddd;padding:20px;text-align:center;border-radius:8px;margin:10px 0}
+</style>
+</head><body>
+<div class="container">
+<div class="header"><h1 id="title">SMS Dashboard</h1>
+<div>
+<span style="margin-right:10px"><span class="status-indicator status-online" id="api-indicator"></span><span id="api-text">API: Online</span></span>
+<span style="margin-right:10px"><span class="status-indicator status-online" id="smpp-indicator"></span><span id="smpp-text">SMPP: Online</span></span>
+<span style="cursor:pointer;margin-right:10px" onclick="toggleTheme()"><span id="theme-icon">☀️ Light</span></span>
+<button class="btn" onclick="setLang('en')">🇬🇧 EN</button>
+<button class="btn" onclick="setLang('zh')">🇨🇳 中文</button>
+<button class="btn" onclick="logout()" id="logoutBtn" style="display:none">Logout</button>
+</div></div>
+<div id="loginPage"><div class="card" style="max-width:400px;margin:50px auto">
+<h2>Login</h2>
+<input type="text" id="username" placeholder="Username" value="admin">
+<input type="password" id="password" placeholder="Password">
+<button class="btn" onclick="handleLogin()" style="width:100%;margin-top:10px">Login</button>
+</div></div>
+<div id="dashboardPage" style="display:none">
+<div class="card balance-card"><h2>Balance: $<span id="bal_val">0.00</span></h2>
+<button class="btn" onclick="openBalanceAdjust()" id="adjust_balance_btn" style="display:none">Adjust Balance</button>
+<button class="btn" onclick="openRateAdjust()" id="set_rate_btn" style="display:none">Set Rate</button>
+</div>
+<div class="inbox-tabs">
+<div class="inbox-tab active" onclick="showInbox('overall')">All Messages</div>
+<div class="inbox-tab" onclick="showInbox('sent')">Sent</div>
+<div class="inbox-tab" onclick="showInbox('replied')">Replied</div>
+<div class="inbox-tab" onclick="showInbox('blocked')">Blocked</div>
+<div class="inbox-tab" onclick="showInbox('upload')">Upload CSV</div>
+<div class="inbox-tab" onclick="showInbox('stats')">Statistics</div>
+<div class="inbox-tab" id="usersTab" onclick="showInbox('users')" style="display:none">Manage Users</div>
+</div>
+<div id="overallContent" class="inbox-content active">
+<h3>All Messages</h3>
+<table><thead><tr><th>Phone</th><th>Content</th><th>Status</th><th>Time</th><th>Actions</th></tr></thead>
+<tbody id="overall_body"></tbody></table></div>
+<div id="sentContent" class="inbox-content">
+<h3>Sent Messages</h3>
+<table><thead><tr><th>Phone</th><th>Content</th><th>Status</th><th>Time</th><th>Actions</th></tr></thead>
+<tbody id="sent_body"></tbody></table></div>
+<div id="repliedContent" class="inbox-content">
+<h3>Replied Messages</h3>
+<table><thead><tr><th>Phone</th><th>Content</th><th>Time</th><th>Actions</th></tr></thead>
+<tbody id="replied_body"></tbody></table></div>
+<div id="blockedContent" class="inbox-content">
+<h3>Blocked Numbers</h3>
+<button class="btn" onclick="downloadBlocklist()" style="margin-bottom:10px">📥 Download Blocked Numbers CSV</button>
+<table><thead><tr><th>Phone</th><th>Reason</th><th>Time</th><th>Actions</th></tr></thead>
+<tbody id="blocked_body"></tbody></table></div>
+<div id="uploadContent" class="inbox-content">
+<h3>Upload Contact List & Send SMS</h3>
+<div class="upload-area">
+<p>📤 Upload CSV file with phone numbers</p>
+<input type="file" id="csvFile" accept=".csv">
+<button class="btn" onclick="downloadTemplate()">📥 Download Template</button>
+</div>
+<div style="margin-top:20px">
+<h4>SMS Message</h4>
+<textarea id="bulkMessage" placeholder="Enter message to send to all numbers in CSV..." rows="5"></textarea>
+<button class="btn" onclick="sendBulkSMS()">📨 Upload & Send SMS</button>
+</div>
+<div id="uploadStatus" style="margin-top:10px;color:#666"></div>
+</div>
+<div id="statsContent" class="inbox-content">
+<h3>Statistics</h3>
+<p>Sent: <span id="sent_count">0</span></p>
+<p>Delivered: <span id="delivered_count">0</span></p>
+<p>Failed: <span id="failed_count">0</span></p>
+</div>
+<div id="usersContent" class="inbox-content">
+<h3>Manage Users</h3>
+<button class="btn" onclick="openCreateUser()">+ Create New User</button>
+<table><thead><tr><th>Username</th><th>Role</th><th>Balance</th><th>Created</th><th>Actions</th></tr></thead>
+<tbody id="users_body"></tbody></table>
+</div>
+</div></div>
+<div id="replyModal" class="modal"><div class="modal-content"><h3>Reply to SMS</h3>
+<input type="text" id="replyPhone" placeholder="Phone" readonly>
+<textarea id="replyContent" placeholder="Message" rows="5"></textarea>
+<button class="btn" onclick="sendReply()">Send</button>
+<button class="btn" onclick="closeModal()">Cancel</button></div></div>
+<div id="blockModal" class="modal"><div class="modal-content"><h3>Block Number</h3>
+<input type="text" id="blockPhone" placeholder="Phone" readonly>
+<textarea id="blockReason" placeholder="Reason"></textarea>
+<button class="btn" onclick="blockNumber()">Block</button>
+<button class="btn" onclick="closeModal()">Cancel</button></div></div>
+<div id="balanceModal" class="modal"><div class="modal-content"><h3>Adjust Balance</h3>
+<input type="number" id="adjustAmount" placeholder="Amount" step="0.01">
+<select id="adjustType"><option value="add">Add</option><option value="subtract">Subtract</option></select>
+<button class="btn" onclick="adjustBalance()">Save</button>
+<button class="btn" onclick="closeModal()">Cancel</button></div></div>
+<div id="rateModal" class="modal"><div class="modal-content"><h3>Set SMS Rate</h3>
+<input type="number" id="newRate" placeholder="Rate per SMS" step="0.01">
+<button class="btn" onclick="setRate()">Save</button>
+<button class="btn" onclick="closeModal()">Cancel</button></div></div>
+<div id="createUserModal" class="modal"><div class="modal-content"><h3>Create New User</h3>
+<input type="text" id="newUsername" placeholder="Username">
+<input type="password" id="newPassword" placeholder="Password">
+<select id="newRole"><option value="用户">User</option><option value="管理员">Admin</option><option value="超级管理员">Super Admin</option></select>
+<input type="number" id="newBalance" placeholder="Initial Balance" step="0.01" value="0">
+<button class="btn" onclick="createUser()">Create</button>
+<button class="btn" onclick="closeModal()">Cancel</button></div></div>
+<script>
+let token=localStorage.getItem('token'),isDarkMode=localStorage.getItem('darkMode')==='true',currentUser=null;
+async function api(url,opts={}){try{const r=await fetch(url,{...opts,headers:{'Content-Type':'application/json',...opts.headers,...(token?{Authorization:'Bearer '+token}:{})}});if(r.status===401){localStorage.removeItem('token');token=null;showLogin();return null}return await r.json()}catch(e){console.error(e);alert('Connection error');return null}}
+async function checkStatus(){const s=await api('/system/status');if(s){document.getElementById('api-indicator').className='status-indicator '+(s.api?'status-online':'status-offline');document.getElementById('api-text').innerText='API: '+(s.api?'Online':'Offline');document.getElementById('smpp-indicator').className='status-indicator '+(s.smpp?'status-online':'status-offline');document.getElementById('smpp-text').innerText='SMPP: '+(s.smpp?'Online':'Offline')}}
+async function handleLogin(){const u=document.getElementById('username').value,p=document.getElementById('password').value,d=await api('/auth/login',{method:'POST',body:JSON.stringify({username:u,password:p})});if(d&&d.access_token){token=d.access_token;localStorage.setItem('token',token);loadDashboard()}else alert('Login failed')}
+async function loadDashboard(){const u=await api('/auth/me');if(!u)return;currentUser=u;document.getElementById('bal_val').innerText=u.balance.toFixed(2);if(u.role==='超级管理员'){document.getElementById('adjust_balance_btn').style.display='inline-block';document.getElementById('set_rate_btn').style.display='inline-block';document.getElementById('usersTab').style.display='block'}loadInbox('overall');loadInbox('sent');loadInbox('replied');loadInbox('blocked');loadStats();checkStatus();setInterval(checkStatus,30000);showDashboard()}
+async function loadInbox(type){const d=await api('/sms/inbox/'+type);if(!d)return;let bodyId;if(type==='overall')bodyId='overall_body';else if(type==='sent')bodyId='sent_body';else if(type==='replied')bodyId='replied_body';else if(type==='blocked')bodyId='blocked_body';if(bodyId){const b=document.getElementById(bodyId);b.innerHTML='';if(d.length===0)b.innerHTML='<tr><td colspan="5" style="text-align:center;color:#999">No messages yet</td></tr>';else d.forEach(l=>{const row=b.insertRow();row.insertCell().innerText=l.phone;row.insertCell().innerText=(l.content||'').substring(0,50);const sc=row.insertCell();sc.innerHTML='<span class="status-'+(l.status||'sent')+'">'+(l.status||'sent')+'</span>';row.insertCell().innerText=new Date(l.time).toLocaleString();const ac=row.insertCell();if(type!=='blocked'){const rb=document.createElement('button');rb.className='btn';rb.innerText='Reply';rb.onclick=()=>openReply(l.phone);ac.appendChild(rb)}const bb=document.createElement('button');bb.className='btn '+(type==='blocked'?'btn-danger':'');bb.innerText=type==='blocked'?'Unblock':'Block';bb.onclick=()=>type==='blocked'?unblockNumber(l.phone):openBlock(l.phone);ac.appendChild(bb)})}}
+async function loadUsers(){const u=await api('/admin/users');if(!u)return;const b=document.getElementById('users_body');b.innerHTML='';u.forEach(user=>{const row=b.insertRow();row.insertCell().innerText=user.username;row.insertCell().innerText=user.role;row.insertCell().innerText='$'+user.balance.toFixed(2);row.insertCell().innerText=new Date(user.created_at).toLocaleDateString();const ac=row.insertCell();const db=document.createElement('button');db.className='btn btn-danger';db.innerText='Delete';db.onclick=()=>deleteUser(user.id);ac.appendChild(db)})}
+async function loadStats(){const s=await api('/sms/stats');if(!s)return;document.getElementById('sent_count').innerText=s.sent;document.getElementById('delivered_count').innerText=s.delivered;document.getElementById('failed_count').innerText=s.failed}
+function showInbox(type){document.querySelectorAll('.inbox-content').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.inbox-tab').forEach(e=>e.classList.remove('active'));document.getElementById(type+'Content').classList.add('active');event.target.classList.add('active');if(['overall','sent','replied','blocked'].includes(type))loadInbox(type);else if(type==='stats')loadStats();else if(type==='users')loadUsers()}
+function openReply(phone){document.getElementById('replyPhone').value=phone;document.getElementById('replyModal').style.display='block'}
+async function sendReply(){const phone=document.getElementById('replyPhone').value,content=document.getElementById('replyContent').value;if(!content.trim()){alert('Enter a message');return}const r=await api('/sms/reply',{method:'POST',body:JSON.stringify({phone,content})});if(r){alert('Reply sent!');closeModal();loadInbox('overall');loadInbox('replied');document.getElementById('replyContent').value=''}}
+function openBlock(phone){document.getElementById('blockPhone').value=phone;document.getElementById('blockModal').style.display='block'}
+async function blockNumber(){const phone=document.getElementById('blockPhone').value,reason=document.getElementById('blockReason').value||'Manual block',r=await api('/sms/block_number',{method:'POST',body:JSON.stringify({phone,reason})});if(r){alert('Number blocked!');closeModal();loadInbox('overall');loadInbox('blocked');document.getElementById('blockReason').value=''}}
+async function unblockNumber(phone){if(!confirm('Unblock '+phone+'?'))return;const r=await api('/sms/unblock_number',{method:'POST',body:JSON.stringify({phone})});if(r){alert('Number unblocked!');loadInbox('blocked')}}
+function downloadTemplate(){const csv='phone,name,email\\n+1234567890,John Doe,john@example.com\\n+0987654321,Jane Smith,jane@example.com';const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='contact_template.csv';a.click()}
+async function downloadBlocklist(){const r=await fetch('/sms/export_blocklist',{headers:{Authorization:'Bearer '+token}});const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='blocked_numbers_'+new Date().toISOString().split('T')[0]+'.csv';a.click()}
+async function sendBulkSMS(){const file=document.getElementById('csvFile').files[0],msg=document.getElementById('bulkMessage').value;if(!file){alert('Please select a CSV file');return}if(!msg.trim()){alert('Please enter a message');return}const formData=new FormData();formData.append('file',file);formData.append('message',msg);const r=await fetch('/sms/send_bulk',{method:'POST',headers:{Authorization:'Bearer '+token},body:formData});const result=await r.json();document.getElementById('uploadStatus').innerText=result.message;if(result.success){alert('✅ SMS sent to '+result.count+' numbers!');document.getElementById('csvFile').value='';document.getElementById('bulkMessage').value='';loadInbox('overall');loadInbox('sent');loadStats()}}
+function openBalanceAdjust(){document.getElementById('balanceModal').style.display='block'}
+async function adjustBalance(){const amount=parseFloat(document.getElementById('adjustAmount').value),type=document.getElementById('adjustType').value;if(isNaN(amount)){alert('Invalid amount');return}const r=await api('/admin/adjust_balance',{method:'POST',body:JSON.stringify({amount,type})});if(r){alert('Balance adjusted!');closeModal();loadDashboard();document.getElementById('adjustAmount').value=''}}
+function openRateAdjust(){document.getElementById('rateModal').style.display='block'}
+async function setRate(){const newRate=parseFloat(document.getElementById('newRate').value);if(isNaN(newRate)||newRate<0){alert('Invalid rate');return}const r=await api('/admin/set_rate',{method:'POST',body:JSON.stringify({rate:newRate})});if(r){alert('Rate updated!');closeModal();document.getElementById('newRate').value=''}}
+function openCreateUser(){document.getElementById('createUserModal').style.display='block'}
+async function createUser(){const username=document.getElementById('newUsername').value,password=document.getElementById('newPassword').value,role=document.getElementById('newRole').value,balance=parseFloat(document.getElementById('newBalance').value)||0;if(!username||!password){alert('Username and password required');return}const r=await api('/admin/create_user',{method:'POST',body:JSON.stringify({username,password,role,balance})});if(r){alert('User created!');closeModal();loadUsers();document.getElementById('newUsername').value='';document.getElementById('newPassword').value='';document.getElementById('newBalance').value='0'}}
+async function deleteUser(id){if(!confirm('Delete this user?'))return;const r=await api('/admin/delete_user/'+id,{method:'DELETE'});if(r){alert('User deleted!');loadUsers()}}
+function toggleTheme(){isDarkMode=!isDarkMode;localStorage.setItem('darkMode',isDarkMode);document.body.classList.toggle('dark-mode',isDarkMode);document.getElementById('theme-icon').innerText=isDarkMode?'🌙 Dark':'☀️ Light'}
+function closeModal(){document.getElementById('replyModal').style.display='none';document.getElementById('blockModal').style.display='none';document.getElementById('balanceModal').style.display='none';document.getElementById('rateModal').style.display='none';document.getElementById('createUserModal').style.display='none'}
+function showLogin(){document.getElementById('loginPage').style.display='block';document.getElementById('dashboardPage').style.display='none';document.getElementById('logoutBtn').style.display='none'}
+function showDashboard(){document.getElementById('loginPage').style.display='none';document.getElementById('dashboardPage').style.display='block';document.getElementById('logoutBtn').style.display='inline-block';if(isDarkMode){document.body.classList.add('dark-mode');document.getElementById('theme-icon').innerText='🌙 Dark'}}
+function logout(){localStorage.removeItem('token');token=null;isDarkMode=false;localStorage.setItem('darkMode','false');document.body.classList.remove('dark-mode');showLogin()}
+function setLang(l){}
+if(isDarkMode){document.body.classList.add('dark-mode');document.getElementById('theme-icon').innerText='🌙 Dark'}
+token?loadDashboard():showLogin();
+</script>
+</body></html>'''
+
+@app.route('/system/status')
+@jwt_required()
+def get_status():
+    return jsonify(system_status)
+
+@app.route('/auth/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    user = User.query.filter_by(username=data.get('username')).first()
+    if user and bcrypt.check_password_hash(user.password_hash, data.get('password')):
+        return jsonify({'access_token': create_access_token(identity=user.id)}), 200
+    return jsonify({'message': 'Invalid credentials'}), 401
+
+@app.route('/auth/me')
+@jwt_required()
+def me():
+    user = User.query.get(get_jwt_identity())
+    if not user:
+        return jsonify({'message': 'User not found'}), 404
+    return jsonify({'id': user.id, 'username': user.username, 'role': user.role, 'balance': user.balance})
+
+@app.route('/sms/inbox/<inbox_type>')
+@jwt_required()
+def inbox(inbox_type):
+    uid = get_jwt_identity()
+    if inbox_type == 'overall':
+        logs = SMSLog.query.filter_by(sender_id=uid).order_by(SMSLog.created_at.desc()).limit(100).all()
+    elif inbox_type == 'sent':
+        logs = SMSLog.query.filter_by(sender_id=uid, is_reply=False).order_by(SMSLog.created_at.desc()).limit(50).all()
+    elif inbox_type == 'replied':
+        logs = SMSLog.query.filter_by(sender_id=uid, is_reply=True).order_by(SMSLog.created_at.desc()).limit(50).all()
+    elif inbox_type == 'blocked':
+        blocked = Blacklist.query.all()
+        return jsonify([{'id': b.id, 'phone': b.phone_number, 'reason': b.reason, 'time': b.created_at.isoformat()} for b in blocked])
+    else:
+        return jsonify({'message': 'Invalid inbox type'}), 400
+    return jsonify([{'phone': l.recipient_number, 'content': l.content, 'status': l.status, 'time': l.created_at.isoformat()} for l in logs])
+
+@app.route('/sms/stats')
+@jwt_required()
+def stats():
+    uid = get_jwt_identity()
+    return jsonify({
+        'sent': SMSLog.query.filter_by(sender_id=uid, is_reply=False).count(),
+        'delivered': SMSLog.query.filter_by(sender_id=uid, status='delivered').count(),
+        'failed': SMSLog.query.filter_by(sender_id=uid, status='failed').count()
+    })
+
+@app.route('/sms/reply', methods=['POST'])
+@jwt_required()
+def send_reply():
+    data = request.get_json()
+    phone, content = data.get('phone'), data.get('content')
+    if not phone or not content:
+        return jsonify({'message': 'Missing data'}), 400
+    user = User.query.get(get_jwt_identity())
+    if not user:
+        return jsonify({'message': 'User not found'}), 404
+    cost = float(os.getenv('SMS_RATE', '0.02'))
+    if user.balance < cost:
+        return jsonify({'message': 'Insufficient balance'}), 400
+    user.balance -= cost
+    log = SMSLog(sender_id=user.id, recipient_number=phone, content=content, char_count=len(content), 
+                 segment_count=1, cost=cost, status='sent', is_reply=False)
+    db.session.add(log)
+    db.session.commit()
+    return jsonify({'message': 'Reply sent'}), 200
+
+@app.route('/sms/block_number', methods=['POST'])
+@jwt_required()
+def block_number():
+    data = request.get_json()
+    phone = data.get('phone')
+    if not phone:
+        return jsonify({'message': 'Missing phone'}), 400
+    if Blacklist.query.filter_by(phone_number=phone).first():
+        return jsonify({'message': 'Already blocked'}), 400
+    db.session.add(Blacklist(phone_number=phone, reason=data.get('reason', 'Manual block')))
+    db.session.commit()
+    return jsonify({'message': 'Number blocked'}), 200
+
+@app.route('/sms/unblock_number', methods=['POST'])
+@jwt_required()
+def unblock_number():
+    data = request.get_json()
+    phone = data.get('phone')
+    blocked = Blacklist.query.filter_by(phone_number=phone).first()
+    if blocked:
+        db.session.delete(blocked)
+        db.session.commit()
+        return jsonify({'message': 'Number unblocked'}), 200
+    return jsonify({'message': 'Number not found'}), 404
+
+@app.route('/sms/export_blocklist')
+@jwt_required()
+def export_blocklist():
+    blocked = Blacklist.query.all()
+    si = StringIO()
+    writer = csv.writer(si)
+    writer.writerow(['Phone Number', 'Reason', 'Blocked Date'])
+    for b in blocked:
+        writer.writerow([b.phone_number, b.reason, b.created_at.strftime('%Y-%m-%d %H:%M:%S')])
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=blocked_numbers.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+@app.route('/sms/send_bulk', methods=['POST'])
+@jwt_required()
+def send_bulk():
+    if 'file' not in request.files or 'message' not in request.form:
+        return jsonify({'success': False, 'message': 'Missing file or message'}), 400
+    file = request.files['file']
+    message = request.form['message']
+    user = User.query.get(get_jwt_identity())
+    
+    lines = file.stream.read().decode('utf-8').splitlines()
+    reader = csv.reader(lines)
+    next(reader, None)  # Skip header
+    phones = [row[0] for row in reader if len(row) > 0]
+    
+    cost_per_sms = float(os.getenv('SMS_RATE', '0.02'))
+    total_cost = len(phones) * cost_per_sms
+    
+    if user.balance < total_cost:
+        return jsonify({'success': False, 'message': f'Insufficient balance. Need ${total_cost:.2f}'}), 400
+    
+    user.balance -= total_cost
+    for phone in phones:
+        log = SMSLog(sender_id=user.id, recipient_number=phone, content=message, 
+                     char_count=len(message), segment_count=1, cost=cost_per_sms, 
+                     status=random.choice(['sent', 'delivered']), is_reply=False)
+        db.session.add(log)
+    db.session.commit()
+    
+    return jsonify({'success': True, 'message': f'SMS sent to {len(phones)} numbers', 'count': len(phones)}), 200
+
+@app.route('/admin/users')
+@jwt_required()
+def get_users():
+    user = User.query.get(get_jwt_identity())
+    if not user or user.role != '超级管理员':
+        return jsonify({'message': 'Access denied'}), 403
+    users = User.query.all()
+    return jsonify([{'id': u.id, 'username': u.username, 'role': u.role, 'balance': u.balance, 'created_at': u.created_at.isoformat()} for u in users])
+
+@app.route('/admin/create_user', methods=['POST'])
+@jwt_required()
+def create_user():
+    user = User.query.get(get_jwt_identity())
+    if not user or user.role != '超级管理员':
+        return jsonify({'message': 'Access denied'}), 403
+    data = request.get_json()
+    username, password, role = data.get('username'), data.get('password'), data.get('role')
+    balance = data.get('balance', 0)
+    if not username or not password:
+        return jsonify({'message': 'Missing data'}), 400
+    if User.query.filter_by(username=username).first():
+        return jsonify({'message': 'Username already exists'}), 400
+    pwd_hash = bcrypt.generate_password_hash(password).decode('utf-8')
+    new_user = User(username=username, password_hash=pwd_hash, role=role, balance=balance, unit_price=0.02)
+    db.session.add(new_user)
+    db.session.commit()
+    return jsonify({'message': 'User created', 'id': new_user.id}), 201
+
+@app.route('/admin/delete_user/<int:user_id>', methods=['DELETE'])
+@jwt_required()
+def delete_user(user_id):
+    admin = User.query.get(get_jwt_identity())
+    if not admin or admin.role != '超级管理员':
+        return jsonify({'message': 'Access denied'}), 403
+    user = User.query.get(user_id)
+    if not user:
+        return jsonify({'message': 'User not found'}), 404
+    if user.id == admin.id:
+        return jsonify({'message': 'Cannot delete yourself'}), 400
+    db.session.delete(user)
+    db.session.commit()
+    return jsonify({'message': 'User deleted'}), 200
+
+@app.route('/admin/adjust_balance', methods=['POST'])
+@jwt_required()
+def adjust_balance():
+    data = request.get_json()
+    user = User.query.get(get_jwt_identity())
+    if not user or user.role != '超级管理员':
+        return jsonify({'message': 'Access denied'}), 403
+    amount, action = data.get('amount'), data.get('type')
+    if not amount or action not in ['add', 'subtract']:
+        return jsonify({'message': 'Invalid data'}), 400
+    user.balance += amount if action == 'add' else -amount
+    db.session.commit()
+    return jsonify({'message': 'Balance updated', 'new_balance': user.balance}), 200
+
+@app.route('/admin/set_rate', methods=['POST'])
+@jwt_required()
+def set_rate():
+    user = User.query.get(get_jwt_identity())
+    if not user or user.role != '超级管理员':
+        return jsonify({'message': 'Access denied'}), 403
+    new_rate = request.get_json().get('rate')
+    if new_rate is None or new_rate < 0:
+        return jsonify({'message': 'Invalid rate'}), 400
+    os.environ['SMS_RATE'] = str(new_rate)
+    return jsonify({'message': f'Rate updated to ${new_rate}/SMS'}), 200
+
+def create_dummy_data():
+    """Create dummy data for demo purposes"""
+    admin = User.query.filter_by(username='admin').first()
+    if not admin:
+        return
+    
+    # Check if we already have data
+    if SMSLog.query.first():
+        return
+    
+    # Create dummy SMS logs
+    statuses = ['sent', 'delivered', 'delivered', 'delivered', 'failed']
+    phones = ['+1234567890', '+0987654321', '+1122334455', '+9988776655', '+5544332211']
+    messages = [
+        'Your verification code is 123456',
+        'Thank you for your order!',
+        'Reminder: Your appointment is tomorrow at 2pm',
+        'Special offer: 50% off today only!',
+        'Your package has been shipped'
+    ]
+    
+    for i in range(20):
+        log = SMSLog(
+            sender_id=admin.id,
+            recipient_number=random.choice(phones),
+            content=random.choice(messages),
+            char_count=random.randint(20, 160),
+            segment_count=1,
+            cost=0.02,
+            status=random.choice(statuses),
+            is_reply=random.choice([True, False]),
+            created_at=datetime.now() - timedelta(days=random.randint(0, 7), hours=random.randint(0, 23))
+        )
+        db.session.add(log)
+    
+    # Create dummy blocked numbers
+    blocked_phones = ['+1111111111', '+2222222222', '+3333333333']
+    reasons = ['Spam', 'User request', 'Abusive content']
+    for phone, reason in zip(blocked_phones, reasons):
+        blacklist = Blacklist(
+            phone_number=phone,
+            reason=reason,
+            created_at=datetime.now() - timedelta(days=random.randint(1, 30))
+        )
+        db.session.add(blacklist)
+    
+    db.session.commit()
+    print('✅ Dummy data created')
+
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
+        if not User.query.filter_by(username='admin').first():
+            pwd = bcrypt.generate_password_hash('Handsomedreams##').decode('utf-8')
+            admin = User(username='admin', password_hash=pwd, role='超级管理员', balance=999999, unit_price=0.02)
+            db.session.add(admin)
+            db.session.commit()
+            print('✅ Admin ready: admin / Handsomedreams##')
+        
+        # Create dummy data for demo
+        create_dummy_data()
+    
+    app.run(host='0.0.0.0', port=5000, debug=False)
